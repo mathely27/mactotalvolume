@@ -471,13 +471,14 @@ struct MixerPopover: View {
         VStack(alignment: .leading, spacing: 4) {
             Text(model.outputDeviceName)
                 .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.white)
                 .lineLimit(1)
                 .padding(.bottom, 3)
 
             if model.apps.isEmpty {
                 Text("Play audio to show app controls")
                     .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.white)
                     .frame(maxWidth: .infinity, minHeight: 26)
             } else {
                 ForEach(model.apps) { app in
@@ -530,14 +531,15 @@ struct GlassVolumeSlider: View {
 
     @GestureState private var dragging = false
     @State private var grabOffset: CGFloat?
-    private let thumbSize: CGFloat = 15
+    private let thumbWidth: CGFloat = 20
+    private let thumbHeight: CGFloat = 13
 
     var body: some View {
         GeometryReader { geometry in
             let width = geometry.size.width
-            let travel = max(1, width - thumbSize)
+            let travel = max(1, width - thumbWidth)
             let offset = travel * value
-            let center = offset + thumbSize / 2
+            let center = offset + thumbWidth / 2
             let track = Capsule()
 
             ZStack(alignment: .leading) {
@@ -545,11 +547,7 @@ struct GlassVolumeSlider: View {
                     .overlay(alignment: .leading) {
                         if value > 0 {
                             track
-                                .fill(LinearGradient(
-                                    colors: [.white.opacity(0.92), .white.opacity(0.55)],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                ))
+                                .fill(.white)
                                 .frame(width: center)
                         }
                     }
@@ -558,7 +556,7 @@ struct GlassVolumeSlider: View {
                     .frame(height: 4)
 
                 thumb
-                    .frame(width: thumbSize, height: thumbSize)
+                    .frame(width: thumbWidth, height: thumbHeight)
                     .offset(x: layoutDirection == .rightToLeft ? -offset : offset)
             }
             .animation(motion, value: value)
@@ -573,12 +571,12 @@ struct GlassVolumeSlider: View {
                         if grabOffset == nil {
                             let start = rtl ? width - drag.startLocation.x : drag.startLocation.x
                             let distance = start - center
-                            grabOffset = abs(distance) <= thumbSize / 2 ? distance : 0
+                            grabOffset = abs(distance) <= thumbWidth / 2 ? distance : 0
                         }
                         var transaction = Transaction()
                         transaction.disablesAnimations = true
                         withTransaction(transaction) {
-                            update((x - (grabOffset ?? 0) - thumbSize / 2) / travel)
+                            update((x - (grabOffset ?? 0) - thumbWidth / 2) / travel)
                         }
                     }
                     .onEnded { _ in grabOffset = nil }
@@ -620,11 +618,20 @@ struct GlassVolumeSlider: View {
 
     @ViewBuilder
     private var thumb: some View {
-        let shape = Circle()
-        if #available(macOS 26.0, *) {
+        let shape = Capsule()
+        if dragging {
+            shape.strokeBorder(
+                LinearGradient(
+                    colors: [.white.opacity(0.8), .white.opacity(0.28)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                ),
+                lineWidth: 1
+            )
+        } else if #available(macOS 26.0, *) {
             shape
-                .fill(.white.opacity(0.26))
-                .glassEffect(.regular.tint(.white.opacity(0.42)), in: shape)
+                .fill(.white.opacity(0.36))
+                .glassEffect(.regular.tint(.white.opacity(0.34)), in: shape)
                 .overlay { shape.strokeBorder(.white.opacity(0.66)) }
         } else {
             shape
