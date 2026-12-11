@@ -480,6 +480,13 @@ final class MixerModel: ObservableObject {
         }
     }
 
+    func quit() {
+        timer?.invalidate()
+        taps.values.forEach { $0.stop() }
+        taps.removeAll()
+        NSApp.terminate(nil)
+    }
+
     func toggleMute(for app: AudioApp) {
         if volumes[app.id, default: 1] == 0 {
             setVolume(rememberedVolumes[app.id, default: 0.5], for: app)
@@ -531,6 +538,15 @@ struct MixerPopover: View {
                     }
                 }
             }
+            Divider()
+                .padding(.top, 4)
+
+            Button("Quit Mac Total Volume") { model.quit() }
+                .buttonStyle(.plain)
+                .font(.system(size: 12, weight: .medium))
+                .padding(.vertical, 5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .keyboardShortcut("q", modifiers: .command)
         }
         .padding(11)
         .frame(width: 248)
