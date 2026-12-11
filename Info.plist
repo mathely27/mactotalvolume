@@ -2,12 +2,16 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>CFBundleDisplayName</key>
+	<string>Mac Total Volume</string>
 	<key>CFBundleExecutable</key>
-	<string>VolumeMixer</string>
+	<string>$(EXECUTABLE_NAME)</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon.icns</string>
 	<key>CFBundleIdentifier</key>
 	<string>com.mathely.mactotalvolume</string>
 	<key>CFBundleName</key>
-	<string>Mactotalvolume</string>
+	<string>Mac Total Volume</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -19,6 +23,6 @@
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSAudioCaptureUsageDescription</key>
-	<string>Mactotalvolume captures app audio so it can adjust that app's volume.</string>
+	<string>Mac Total Volume captures app audio to adjust each app’s volume.</string>
 </dict>
 </plist>

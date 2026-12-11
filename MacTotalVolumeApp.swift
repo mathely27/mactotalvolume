@@ -22,7 +22,7 @@ struct AudioApp: Identifiable, Equatable {
 enum AudioProcessMonitor {
     private static let mixerBundleID = "com.mathely.mactotalvolume"
 
-    static func activeOutputApps() -> [AudioApp] {
+    static func activeOutputApps() -> [AudioApp]? {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyProcessObjectList,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -31,9 +31,10 @@ enum AudioProcessMonitor {
         var byteCount: UInt32 = 0
         guard AudioObjectGetPropertyDataSize(
             AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &byteCount
-        ) == noErr, byteCount > 0 else {
-            return []
+        ) == noErr else {
+            return nil
         }
+        guard byteCount > 0 else { return [] }
 
         let count = Int(byteCount) / MemoryLayout<AudioObjectID>.stride
         var processIDs = [AudioObjectID](repeating: 0, count: count)
@@ -45,7 +46,7 @@ enum AudioProcessMonitor {
             )
         }
         guard processReadStatus == noErr else {
-            return []
+            return nil
         }
 
         let runningApps = NSWorkspace.shared.runningApplications
@@ -86,12 +87,16 @@ enum AudioProcessMonitor {
             processes.append((id, name, processObjectID, app))
         }
 
-        return processes.map { process in
+        return Dictionary(grouping: processes, by: \.id).values.compactMap { group in
+            guard let process = group.first else { return nil }
             let icon = process.app?.icon ?? NSWorkspace.shared.icon(forFileType: "app")
             return AudioApp(id: process.id, name: process.name, icon: icon,
-                            processObjectIDs: [process.objectID])
+                            processObjectIDs: group.map(\.objectID).sorted())
         }
-        .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        .sorted { lhs, rhs in
+            let order = lhs.name.localizedCaseInsensitiveCompare(rhs.name)
+            return order == .orderedSame ? lhs.id < rhs.id : order == .orderedAscending
+        }
     }
 
     static func defaultOutputName() -> String {
@@ -164,9 +169,19 @@ enum AudioProcessMonitor {
     }
 }
 
-/// Holds a lock-free gain value read from Core Audio's real-time I/O callback.
+/// Shares the target gain with the audio callback.
 final class GainStorage: @unchecked Sendable {
     private let lock = OSAllocatedUnfairLock(initialState: Float(1))
+
+    // Only the audio callback reads and writes this value after playback starts.
+    private var renderedGain: Float?
+
+    func nextRamp() -> (start: Float, end: Float) {
+        let target = value
+        let start = renderedGain ?? 1
+        renderedGain = target
+        return (start, target)
+    }
 
     var value: Float {
         get { lock.withLock { $0 } }
@@ -188,7 +203,7 @@ final class AppVolumeTap: @unchecked Sendable {
 
         let outputUID = try Self.defaultOutputDeviceUID()
         let tapDescription = CATapDescription(stereoMixdownOfProcesses: processObjectIDs)
-        tapDescription.name = "Mactotalvolume app mixer"
+        tapDescription.name = "Mac Total Volume app mixer"
         tapDescription.muteBehavior = CATapMuteBehavior.mutedWhenTapped
         tapDescription.deviceUID = outputUID
 
@@ -209,7 +224,7 @@ final class AppVolumeTap: @unchecked Sendable {
                 kAudioSubDeviceDriftCompensationKey as String: false
             ]
             let aggregateDescription: [String: Any] = [
-                kAudioAggregateDeviceNameKey as String: "Mactotalvolume private audio route",
+                kAudioAggregateDeviceNameKey as String: "Mac Total Volume private audio route",
                 kAudioAggregateDeviceUIDKey as String: aggregateUID,
                 kAudioAggregateDeviceIsPrivateKey as String: true,
                 kAudioAggregateDeviceIsStackedKey as String: false,
@@ -231,7 +246,8 @@ final class AppVolumeTap: @unchecked Sendable {
             let procStatus = AudioDeviceCreateIOProcIDWithBlock(
                 &procID, aggregateID, nil
             ) { _, inputData, _, outputData, _ in
-                Self.copyAudio(inputData, to: outputData, gain: gainStorage.value)
+                let ramp = gainStorage.nextRamp()
+                Self.copyAudio(inputData, to: outputData, startGain: ramp.start, endGain: ramp.end)
             }
             guard procStatus == noErr, let procID else {
                 throw MixerError.coreAudio(procStatus)
@@ -273,7 +289,8 @@ final class AppVolumeTap: @unchecked Sendable {
     private static func copyAudio(
         _ inputData: UnsafePointer<AudioBufferList>,
         to outputData: UnsafeMutablePointer<AudioBufferList>,
-        gain: Float
+        startGain: Float,
+        endGain: Float
     ) {
         let inputBuffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inputData))
         let outputBuffers = UnsafeMutableAudioBufferListPointer(outputData)
@@ -299,6 +316,7 @@ final class AppVolumeTap: @unchecked Sendable {
             let outputChannels = max(output.mNumberChannels, 1)
             let outputFrames = Int(output.mDataByteSize) / MemoryLayout<Float>.size / Int(outputChannels)
 
+            let gainStep = (endGain - startGain) / Float(max(outputFrames, 1))
             for localChannel in 0..<Int(outputChannels) {
                 let globalChannel = (outputBuffers[..<outputIndex].reduce(0) { $0 + Int($1.mNumberChannels) } + localChannel) % Int(totalInputChannels)
                 guard let inputIndex = channelOffsets.firstIndex(where: { Int($0) > globalChannel }) else { continue }
@@ -315,6 +333,7 @@ final class AppVolumeTap: @unchecked Sendable {
                 for frame in 0..<frames {
                     let sourceIndex = frame * Int(inputChannels) + channelInBuffer
                     let destinationIndex = frame * Int(outputChannels) + localChannel
+                    let gain = startGain + gainStep * Float(frame + 1)
                     destination[destinationIndex] = source[sourceIndex] * gain
                 }
                 if frames < outputFrames {
@@ -379,7 +398,6 @@ enum MixerError: LocalizedError {
 final class MixerModel: ObservableObject {
     @Published private(set) var apps: [AudioApp] = []
     @Published private(set) var outputDeviceName = AudioProcessMonitor.defaultOutputName()
-    @Published private(set) var lastUpdated = Date()
     @Published private(set) var volumes: [String: Double] = [:]
     @Published var errorMessage: String?
 
@@ -395,22 +413,25 @@ final class MixerModel: ObservableObject {
     }
 
     func refresh() {
-        let nextApps = AudioProcessMonitor.activeOutputApps()
-        outputDeviceName = AudioProcessMonitor.defaultOutputName()
-        let liveIDs = Set(nextApps.map(\.id))
-        for oldID in Array(taps.keys) where !liveIDs.contains(oldID) {
-            taps.removeValue(forKey: oldID)?.stop()
-            volumes.removeValue(forKey: oldID)
+        let nextDeviceName = AudioProcessMonitor.defaultOutputName()
+        if nextDeviceName != outputDeviceName { outputDeviceName = nextDeviceName }
+        guard let nextApps = AudioProcessMonitor.activeOutputApps() else { return }
+
+        let nextAppsByID = Dictionary(uniqueKeysWithValues: nextApps.map { ($0.id, $0) })
+        var nextVolumes = volumes
+        for oldApp in apps where nextAppsByID[oldApp.id] != oldApp {
+            taps.removeValue(forKey: oldApp.id)?.stop()
+            nextVolumes.removeValue(forKey: oldApp.id)
+            rememberedVolumes.removeValue(forKey: oldApp.id)
         }
-        for app in nextApps where volumes[app.id] == nil {
-            volumes[app.id] = 1
-        }
-        apps = nextApps
-        lastUpdated = Date()
+        if nextVolumes != volumes { volumes = nextVolumes }
+        if nextApps != apps { apps = nextApps }
     }
 
     func setVolume(_ volume: Double, for app: AudioApp) {
+        guard errorMessage == nil, apps.contains(app) else { return }
         let value = min(max(volume, 0), 1)
+        guard value != volumes[app.id, default: 1] else { return }
         // Keep the audio callback alive at the slider's zero position. A true
         // stream of all-zero samples can make some browser audio clients stall;
         // -80 dB is effectively silent, but can be raised immediately again.
@@ -429,7 +450,6 @@ final class MixerModel: ObservableObject {
             errorMessage = nil
         } catch {
             taps.removeValue(forKey: app.id)?.stop()
-            volumes[app.id] = volumes[app.id] ?? 1
             errorMessage = "Couldn't control this app's audio. \(error.localizedDescription)"
         }
     }
@@ -494,14 +514,13 @@ struct MixerPopover: View {
                                     .font(.system(size: 11, weight: .medium))
                                     .foregroundStyle(.secondary)
 
-                                Slider(
+                                GlassVolumeSlider(
+                                    name: app.name,
                                     value: Binding(
                                         get: { model.volumes[app.id, default: 1] },
                                         set: { model.setVolume($0, for: app) }
-                                    ),
-                                    in: 0...1
+                                    )
                                 )
-                                .tint(.primary.opacity(0.9))
 
                                 Image(systemName: "speaker.wave.2.fill")
                                     .font(.system(size: 13, weight: .medium))
@@ -522,6 +541,19 @@ struct MixerPopover: View {
         }
         .padding(17)
         .frame(width: 370)
+        .background {
+            Rectangle()
+                .fill(.ultraThinMaterial)
+                .overlay(alignment: .top) {
+                    LinearGradient(
+                        colors: [.white.opacity(0.12), .clear],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: 76)
+                }
+                .ignoresSafeArea()
+        }
         .alert("Couldn't adjust volume", isPresented: Binding(
             get: { model.errorMessage != nil },
             set: { if !$0 { model.errorMessage = nil } }
@@ -533,8 +565,109 @@ struct MixerPopover: View {
     }
 }
 
+struct GlassVolumeSlider: View {
+    let name: String
+    @Binding var value: Double
+    @Environment(\.layoutDirection) private var layoutDirection
+    @FocusState private var isFocused: Bool
+
+    @State private var grabOffset: CGFloat?
+
+    private let thumbSize: CGFloat = 22
+
+    var body: some View {
+        GeometryReader { geometry in
+            let travel = max(1, geometry.size.width - thumbSize)
+            let offset = travel * value
+            let thumbCenter = offset + thumbSize / 2
+            let track = Capsule()
+
+            ZStack(alignment: .leading) {
+                track
+                    .fill(.black.opacity(0.26))
+                    .overlay(alignment: .leading) {
+                        if value > 0 {
+                            track
+                                .fill(
+                                    LinearGradient(
+                                        colors: [.white.opacity(0.94), .white.opacity(0.55)],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                                )
+                                .frame(width: thumbCenter)
+                        }
+                    }
+                    .overlay { track.strokeBorder(.white.opacity(0.23)) }
+                    .clipShape(track)
+                    .frame(height: 7)
+
+                thumb
+                    .frame(width: thumbSize, height: thumbSize)
+                    .offset(x: layoutDirection == .rightToLeft ? -offset : offset)
+            }
+            .frame(maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0, coordinateSpace: .named("volumeTrack"))
+                    .onChanged { drag in
+                        let isRTL = layoutDirection == .rightToLeft
+                        let x = isRTL ? geometry.size.width - drag.location.x : drag.location.x
+                        if grabOffset == nil {
+                            isFocused = true
+                            let startX = isRTL ? geometry.size.width - drag.startLocation.x : drag.startLocation.x
+                            let distance = startX - thumbCenter
+                            grabOffset = abs(distance) <= thumbSize / 2 ? distance : 0
+                        }
+                        update((x - (grabOffset ?? 0) - thumbSize / 2) / travel)
+                    }
+                    .onEnded { _ in grabOffset = nil }
+            )
+            .coordinateSpace(name: "volumeTrack")
+        }
+        .frame(height: 28)
+        .focusable()
+        .focused($isFocused)
+        .onKeyPress(keys: [.leftArrow, .rightArrow, .upArrow, .downArrow], phases: [.down, .repeat]) { press in
+            let increase = press.key == .upArrow ||
+                press.key == (layoutDirection == .leftToRight ? .rightArrow : .leftArrow)
+            update(value + (increase ? 0.05 : -0.05))
+            return .handled
+        }
+        .accessibilityLabel("Volume for \(name)")
+        .accessibilityValue(value.formatted(.percent.precision(.fractionLength(0))))
+        .accessibilityAdjustableAction { direction in
+            switch direction {
+            case .increment: update(value + 0.05)
+            case .decrement: update(value - 0.05)
+            @unknown default: break
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var thumb: some View {
+        if #available(macOS 26.0, *) {
+            Circle()
+                .fill(.white.opacity(grabOffset == nil ? 0.14 : 0.25))
+                .glassEffect(.regular.tint(.white.opacity(0.36)), in: .circle)
+                .overlay { Circle().strokeBorder(.white.opacity(0.58)) }
+                .shadow(color: .black.opacity(0.3), radius: 4, y: 2)
+        } else {
+            Circle()
+                .fill(.regularMaterial)
+                .overlay { Circle().strokeBorder(.white.opacity(0.55)) }
+                .shadow(color: .black.opacity(0.23), radius: 3, y: 1)
+        }
+    }
+
+    private func update(_ newValue: Double) {
+        value = min(max(newValue, 0), 1)
+    }
+}
+
 @main
-struct VolumeMixerApp: App {
+struct MacTotalVolumeApp: App {
     @StateObject private var model = MixerModel()
 
     var body: some Scene {
