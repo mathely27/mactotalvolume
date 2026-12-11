@@ -468,92 +468,45 @@ struct MixerPopover: View {
     @EnvironmentObject private var model: MixerModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 4) {
             Text(model.outputDeviceName)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(.primary.opacity(0.88))
+                .font(.system(size: 12, weight: .semibold))
                 .lineLimit(1)
-                .padding(.horizontal, 8)
+                .padding(.bottom, 3)
 
             if model.apps.isEmpty {
-                Label("Play audio to show app controls", systemImage: "speaker.wave.2.fill")
-                    .font(.system(size: 12, weight: .medium))
+                Text("Play audio to show app controls")
+                    .font(.system(size: 12))
                     .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
-                    .padding(.horizontal, 9)
+                    .frame(maxWidth: .infinity, minHeight: 26)
             } else {
-                VStack(spacing: 9) {
-                    ForEach(model.apps) { app in
-                        VStack(spacing: 7) {
-                            HStack(spacing: 9) {
-                                Button { model.toggleMute(for: app) } label: {
-                                    Image(nsImage: app.icon)
-                                        .resizable()
-                                        .aspectRatio(contentMode: .fit)
-                                        .frame(width: 21, height: 21)
-                                        .overlay(alignment: .bottomTrailing) {
-                                            if model.volumes[app.id, default: 1] == 0 {
-                                                Image(systemName: "speaker.slash.fill")
-                                                    .font(.system(size: 8, weight: .bold))
-                                                    .padding(2)
-                                                    .background(.regularMaterial, in: Circle())
-                                            }
-                                        }
-                                }
-                                .buttonStyle(.plain)
-                                .help("Mute or unmute \(app.name)")
-
-                                Text(app.name)
-                                    .font(.system(size: 13, weight: .medium))
-                                    .lineLimit(1)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-
-                            HStack(spacing: 9) {
-                                Image(systemName: "speaker.fill")
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(.secondary)
-
-                                GlassVolumeSlider(
-                                    name: app.name,
-                                    value: Binding(
-                                        get: { model.volumes[app.id, default: 1] },
-                                        set: { model.setVolume($0, for: app) }
-                                    )
-                                )
-
-                                Image(systemName: "speaker.wave.2.fill")
-                                    .font(.system(size: 13, weight: .medium))
-                                    .foregroundStyle(.secondary)
-                            }
+                ForEach(model.apps) { app in
+                    let volume = model.volumes[app.id, default: 1]
+                    HStack(spacing: 9) {
+                        Button { model.toggleMute(for: app) } label: {
+                            Image(nsImage: app.icon)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: 18, height: 18)
+                                .opacity(volume == 0 ? 0.45 : 1)
                         }
-                        .padding(.horizontal, 9)
+                        .buttonStyle(.plain)
+                        .help(volume == 0 ? "Unmute \(app.name)" : "Mute \(app.name)")
+                        .accessibilityLabel(volume == 0 ? "Unmute \(app.name)" : "Mute \(app.name)")
 
-                        if app.id != model.apps.last?.id {
-                            Rectangle()
-                                .fill(.white.opacity(0.14))
-                                .frame(height: 0.7)
-                                .padding(.horizontal, 8)
-                        }
+                        GlassVolumeSlider(
+                            name: app.name,
+                            value: Binding(
+                                get: { model.volumes[app.id, default: 1] },
+                                set: { model.setVolume($0, for: app) }
+                            )
+                        )
                     }
                 }
             }
         }
-        .padding(17)
-        .frame(width: 370)
-        .background {
-            Rectangle()
-                .fill(.ultraThinMaterial)
-                .overlay(alignment: .top) {
-                    LinearGradient(
-                        colors: [.white.opacity(0.12), .clear],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                    .frame(height: 76)
-                }
-                .ignoresSafeArea()
-        }
+        .padding(11)
+        .frame(width: 248)
         .alert("Couldn't adjust volume", isPresented: Binding(
             get: { model.errorMessage != nil },
             set: { if !$0 { model.errorMessage = nil } }
@@ -569,65 +522,73 @@ struct GlassVolumeSlider: View {
     let name: String
     @Binding var value: Double
     @Environment(\.layoutDirection) private var layoutDirection
-    @FocusState private var isFocused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    private var motion: Animation? {
+        reduceMotion ? nil : .easeOut(duration: 0.16)
+    }
+
+    @GestureState private var dragging = false
     @State private var grabOffset: CGFloat?
-
-    private let thumbSize: CGFloat = 22
+    private let thumbSize: CGFloat = 15
 
     var body: some View {
         GeometryReader { geometry in
-            let travel = max(1, geometry.size.width - thumbSize)
+            let width = geometry.size.width
+            let travel = max(1, width - thumbSize)
             let offset = travel * value
-            let thumbCenter = offset + thumbSize / 2
+            let center = offset + thumbSize / 2
             let track = Capsule()
 
             ZStack(alignment: .leading) {
-                track
-                    .fill(.black.opacity(0.26))
+                trackSurface
                     .overlay(alignment: .leading) {
                         if value > 0 {
                             track
-                                .fill(
-                                    LinearGradient(
-                                        colors: [.white.opacity(0.94), .white.opacity(0.55)],
-                                        startPoint: .top,
-                                        endPoint: .bottom
-                                    )
-                                )
-                                .frame(width: thumbCenter)
+                                .fill(LinearGradient(
+                                    colors: [.white.opacity(0.92), .white.opacity(0.55)],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                ))
+                                .frame(width: center)
                         }
                     }
-                    .overlay { track.strokeBorder(.white.opacity(0.23)) }
+                    .overlay { track.strokeBorder(.primary.opacity(0.14)) }
                     .clipShape(track)
-                    .frame(height: 7)
+                    .frame(height: 4)
 
                 thumb
                     .frame(width: thumbSize, height: thumbSize)
                     .offset(x: layoutDirection == .rightToLeft ? -offset : offset)
             }
+            .animation(motion, value: value)
             .frame(maxHeight: .infinity)
             .contentShape(Rectangle())
             .gesture(
-                DragGesture(minimumDistance: 0, coordinateSpace: .named("volumeTrack"))
+                DragGesture(minimumDistance: 0)
+                    .updating($dragging) { _, active, _ in active = true }
                     .onChanged { drag in
-                        let isRTL = layoutDirection == .rightToLeft
-                        let x = isRTL ? geometry.size.width - drag.location.x : drag.location.x
+                        let rtl = layoutDirection == .rightToLeft
+                        let x = rtl ? width - drag.location.x : drag.location.x
                         if grabOffset == nil {
-                            isFocused = true
-                            let startX = isRTL ? geometry.size.width - drag.startLocation.x : drag.startLocation.x
-                            let distance = startX - thumbCenter
+                            let start = rtl ? width - drag.startLocation.x : drag.startLocation.x
+                            let distance = start - center
                             grabOffset = abs(distance) <= thumbSize / 2 ? distance : 0
                         }
-                        update((x - (grabOffset ?? 0) - thumbSize / 2) / travel)
+                        var transaction = Transaction()
+                        transaction.disablesAnimations = true
+                        withTransaction(transaction) {
+                            update((x - (grabOffset ?? 0) - thumbSize / 2) / travel)
+                        }
                     }
                     .onEnded { _ in grabOffset = nil }
             )
-            .coordinateSpace(name: "volumeTrack")
+            .onChange(of: dragging) { _, active in
+                if !active { grabOffset = nil }
+            }
         }
-        .frame(height: 28)
-        .focusable()
-        .focused($isFocused)
+        .frame(height: 24)
+        .focusable(interactions: .activate)
         .onKeyPress(keys: [.leftArrow, .rightArrow, .upArrow, .downArrow], phases: [.down, .repeat]) { press in
             let increase = press.key == .upArrow ||
                 press.key == (layoutDirection == .leftToRight ? .rightArrow : .leftArrow)
@@ -646,18 +607,29 @@ struct GlassVolumeSlider: View {
     }
 
     @ViewBuilder
-    private var thumb: some View {
+    private var trackSurface: some View {
+        let shape = Capsule()
         if #available(macOS 26.0, *) {
-            Circle()
-                .fill(.white.opacity(grabOffset == nil ? 0.14 : 0.25))
-                .glassEffect(.regular.tint(.white.opacity(0.36)), in: .circle)
-                .overlay { Circle().strokeBorder(.white.opacity(0.58)) }
-                .shadow(color: .black.opacity(0.3), radius: 4, y: 2)
+            shape
+                .fill(.clear)
+                .glassEffect(.regular, in: shape)
         } else {
-            Circle()
+            shape.fill(.regularMaterial)
+        }
+    }
+
+    @ViewBuilder
+    private var thumb: some View {
+        let shape = Circle()
+        if #available(macOS 26.0, *) {
+            shape
+                .fill(.white.opacity(0.26))
+                .glassEffect(.regular.tint(.white.opacity(0.42)), in: shape)
+                .overlay { shape.strokeBorder(.white.opacity(0.66)) }
+        } else {
+            shape
                 .fill(.regularMaterial)
-                .overlay { Circle().strokeBorder(.white.opacity(0.55)) }
-                .shadow(color: .black.opacity(0.23), radius: 3, y: 1)
+                .overlay { shape.strokeBorder(.white.opacity(0.66)) }
         }
     }
 
