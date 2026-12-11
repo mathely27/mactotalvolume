@@ -4,25 +4,25 @@ import Combine
 import CoreAudio
 import os
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct AudioApp: Identifiable, Equatable {
     let id: String
     let name: String
     let icon: NSImage
     let processObjectIDs: [AudioObjectID]
+    let ownerPID: pid_t?
 
     static func == (lhs: AudioApp, rhs: AudioApp) -> Bool {
-        lhs.id == rhs.id && lhs.processObjectIDs == rhs.processObjectIDs
+        lhs.id == rhs.id && lhs.name == rhs.name && lhs.processObjectIDs == rhs.processObjectIDs
     }
 }
 
-/// Reads the Core Audio process list and maps audio process IDs to app names.
-/// Chromium and other apps may expose helper processes; keeping them separate
-/// lets each active audio process receive its own tap and control.
+/// Maps Core Audio processes to the running apps that own them.
 enum AudioProcessMonitor {
     private static let mixerBundleID = "com.mathely.mactotalvolume"
 
-    static func activeOutputApps() -> [AudioApp]? {
+    static func outputApps(retaining previousApps: [AudioApp]) -> [AudioApp]? {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyProcessObjectList,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -34,12 +34,11 @@ enum AudioProcessMonitor {
         ) == noErr else {
             return nil
         }
-        guard byteCount > 0 else { return [] }
 
         let count = Int(byteCount) / MemoryLayout<AudioObjectID>.stride
         var processIDs = [AudioObjectID](repeating: 0, count: count)
         let processReadStatus = processIDs.withUnsafeMutableBufferPointer { buffer in
-            guard let baseAddress = buffer.baseAddress else { return OSStatus(-50) }
+            guard let baseAddress = buffer.baseAddress, !buffer.isEmpty else { return noErr }
             return AudioObjectGetPropertyData(
                 AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &byteCount,
                 baseAddress
@@ -55,44 +54,61 @@ enum AudioProcessMonitor {
             runningApps.compactMap { app in app.bundleIdentifier.map { ($0, app) } },
             uniquingKeysWith: { first, _ in first }
         )
-        var processes: [(id: String, name: String, objectID: AudioObjectID, app: NSRunningApplication?)] = []
+        let visibleApps = runningApps.filter { $0.activationPolicy == .regular }
+        let previousIDs = Set(previousApps.map(\.id))
+        var processes: [(
+            id: String, name: String, objectID: AudioObjectID,
+            app: NSRunningApplication?, bundleID: String?, active: Bool
+        )] = []
 
-        for processObjectID in processIDs {
-            guard let isRunningOutput = readUInt32(
-                processObjectID, selector: kAudioProcessPropertyIsRunningOutput
-            ), isRunningOutput != 0,
-               let pid = readPID(processObjectID, selector: kAudioProcessPropertyPID) else {
-                continue
-            }
+        let readCount = min(processIDs.count, Int(byteCount) / MemoryLayout<AudioObjectID>.stride)
+        for processObjectID in processIDs.prefix(readCount) {
+            guard let pid = readPID(processObjectID, selector: kAudioProcessPropertyPID) else { continue }
 
             let processBundleID = readBundleID(processObjectID)
             let processApp = appsByPID[pid] ?? processBundleID.flatMap { appsByBundleID[$0] }
-            // Helper processes (Chromium renderers, media helpers, etc.) should
-            // use their parent app's name and icon while keeping a separate PID
-            // so each independently audible process still gets its own slider.
-            let parentApp = processBundleID.flatMap { bundleID in
-                runningApps
-                    .filter { app in
-                        guard let parentID = app.bundleIdentifier else { return false }
-                        return !parentID.localizedCaseInsensitiveContains(".helper")
-                            && bundleID.hasPrefix(parentID + ".")
-                    }
-                    .max { ($0.bundleIdentifier?.count ?? 0) < ($1.bundleIdentifier?.count ?? 0) }
-            }
+            let executablePath = processApp?.executableURL?.path
+            let parentApp = visibleApps.filter { candidate in
+                if let parentPath = candidate.bundleURL?.path,
+                   executablePath?.hasPrefix(parentPath + "/") == true {
+                    return true
+                }
+                guard let parentID = candidate.bundleIdentifier else { return false }
+                return processBundleID?.hasPrefix(parentID + ".") == true
+            }.max { ($0.bundleURL?.path.count ?? 0) < ($1.bundleURL?.path.count ?? 0) }
             let app = parentApp ?? processApp
             let bundleID = app?.bundleIdentifier ?? processBundleID
-            guard bundleID != mixerBundleID else { continue }
-            let id = "pid:\(pid)"
+            guard bundleID != mixerBundleID, pid != ProcessInfo.processInfo.processIdentifier else { continue }
+
+            let id = "pid:\(app?.processIdentifier ?? pid)"
             let name = app?.localizedName ?? bundleID ?? "Audio process (PID \(pid))"
-            processes.append((id, name, processObjectID, app))
+            let active = (readUInt32(processObjectID, selector: kAudioProcessPropertyIsRunningOutput) ?? 0) != 0
+            processes.append((id, name, processObjectID, app, bundleID, active))
         }
 
-        return Dictionary(grouping: processes, by: \.id).values.compactMap { group in
-            guard let process = group.first else { return nil }
-            let icon = process.app?.icon ?? NSWorkspace.shared.icon(forFileType: "app")
-            return AudioApp(id: process.id, name: process.name, icon: icon,
-                            processObjectIDs: group.map(\.objectID).sorted())
+        var result = Dictionary(grouping: processes, by: \.id).values.compactMap { group -> AudioApp? in
+            guard let process = group.first,
+                  previousIDs.contains(process.id) || group.contains(where: \.active) else { return nil }
+            let workspace = NSWorkspace.shared
+            let bundleURL = process.app?.bundleURL ?? process.bundleID.flatMap {
+                workspace.urlForApplication(withBundleIdentifier: $0)
+            }
+            let icon = process.app?.icon ?? bundleURL.map { workspace.icon(forFile: $0.path) }
+                ?? workspace.icon(for: .application)
+            return AudioApp(
+                id: process.id, name: process.name, icon: icon,
+                processObjectIDs: Array(Set(group.map(\.objectID))).sorted(),
+                ownerPID: process.app?.processIdentifier
+            )
         }
+        let currentIDs = Set(result.map(\.id))
+        for app in previousApps where !currentIDs.contains(app.id) {
+            guard let ownerPID = app.ownerPID, appsByPID[ownerPID] != nil else { continue }
+            result.append(AudioApp(
+                id: app.id, name: app.name, icon: app.icon, processObjectIDs: [], ownerPID: ownerPID
+            ))
+        }
+        return result
         .sorted { lhs, rhs in
             let order = lhs.name.localizedCaseInsensitiveCompare(rhs.name)
             return order == .orderedSame ? lhs.id < rhs.id : order == .orderedAscending
@@ -415,42 +431,52 @@ final class MixerModel: ObservableObject {
     func refresh() {
         let nextDeviceName = AudioProcessMonitor.defaultOutputName()
         if nextDeviceName != outputDeviceName { outputDeviceName = nextDeviceName }
-        guard let nextApps = AudioProcessMonitor.activeOutputApps() else { return }
+        guard let nextApps = AudioProcessMonitor.outputApps(retaining: apps) else { return }
 
         let nextAppsByID = Dictionary(uniqueKeysWithValues: nextApps.map { ($0.id, $0) })
         var nextVolumes = volumes
-        for oldApp in apps where nextAppsByID[oldApp.id] != oldApp {
-            taps.removeValue(forKey: oldApp.id)?.stop()
-            nextVolumes.removeValue(forKey: oldApp.id)
-            rememberedVolumes.removeValue(forKey: oldApp.id)
+        for oldApp in apps {
+            guard let nextApp = nextAppsByID[oldApp.id] else {
+                taps.removeValue(forKey: oldApp.id)?.stop()
+                nextVolumes.removeValue(forKey: oldApp.id)
+                rememberedVolumes.removeValue(forKey: oldApp.id)
+                continue
+            }
+            if nextApp.processObjectIDs != oldApp.processObjectIDs {
+                taps.removeValue(forKey: oldApp.id)?.stop()
+            }
+            if taps[nextApp.id] == nil, let volume = nextVolumes[nextApp.id],
+               volume != 1, !nextApp.processObjectIDs.isEmpty {
+                try? applyGain(volume, to: nextApp)
+            }
         }
         if nextVolumes != volumes { volumes = nextVolumes }
         if nextApps != apps { apps = nextApps }
     }
 
     func setVolume(_ volume: Double, for app: AudioApp) {
-        guard errorMessage == nil, apps.contains(app) else { return }
+        guard errorMessage == nil, let currentApp = apps.first(where: { $0.id == app.id }) else { return }
         let value = min(max(volume, 0), 1)
         guard value != volumes[app.id, default: 1] else { return }
-        // Keep the audio callback alive at the slider's zero position. A true
-        // stream of all-zero samples can make some browser audio clients stall;
-        // -80 dB is effectively silent, but can be raised immediately again.
-        let callbackGain = value == 0 ? 0.0001 : Float(value)
         do {
-            if let tap = taps[app.id] {
-                tap.setGain(callbackGain)
-            } else {
-                taps[app.id] = try AppVolumeTap(
-                    processObjectIDs: app.processObjectIDs,
-                    gain: callbackGain
-                )
-            }
+            try applyGain(value, to: currentApp)
             volumes[app.id] = value
             if value > 0 { rememberedVolumes[app.id] = value }
-            errorMessage = nil
         } catch {
-            taps.removeValue(forKey: app.id)?.stop()
             errorMessage = "Couldn't control this app's audio. \(error.localizedDescription)"
+        }
+    }
+
+    private func applyGain(_ value: Double, to app: AudioApp) throws {
+        guard !app.processObjectIDs.isEmpty else { return }
+        // A near-silent signal keeps some browser audio clients from stalling.
+        let callbackGain = value == 0 ? 0.0001 : Float(value)
+        if let tap = taps[app.id] {
+            tap.setGain(callbackGain)
+        } else {
+            taps[app.id] = try AppVolumeTap(
+                processObjectIDs: app.processObjectIDs, gain: callbackGain
+            )
         }
     }
 
@@ -616,28 +642,23 @@ struct GlassVolumeSlider: View {
         }
     }
 
-    @ViewBuilder
     private var thumb: some View {
         let shape = Capsule()
-        if dragging {
-            shape.strokeBorder(
-                LinearGradient(
-                    colors: [.white.opacity(0.8), .white.opacity(0.28)],
-                    startPoint: .top,
-                    endPoint: .bottom
-                ),
-                lineWidth: 1
-            )
-        } else if #available(macOS 26.0, *) {
-            shape
-                .fill(.white.opacity(0.36))
-                .glassEffect(.regular.tint(.white.opacity(0.34)), in: shape)
-                .overlay { shape.strokeBorder(.white.opacity(0.66)) }
-        } else {
-            shape
-                .fill(.regularMaterial)
-                .overlay { shape.strokeBorder(.white.opacity(0.66)) }
-        }
+        return shape
+            .fill(.white.opacity(dragging ? 0 : 1))
+            .overlay {
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: [.white.opacity(0.85), .white.opacity(0.3)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 1
+                )
+                .opacity(dragging ? 1 : 0)
+            }
+            .scaleEffect(dragging ? 1.18 : 1)
+            .animation(motion, value: dragging)
     }
 
     private func update(_ newValue: Double) {
